@@ -1,6 +1,10 @@
 # %%
 import argparse
+import json
 import logging
+import os
+import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +112,86 @@ def headline_fields(variables_and_levels: list[str]) -> list[int]:
     return fields
 
 
+# Temporary: names the JSON file that receives the streaming timings.
+PROFILE_ENV = "OTTER_STREAM_PROFILE"
+
+
+def _peak_rss_gb() -> float | None:
+    """Peak resident memory of this process in GB, where it is reported."""
+    try:
+        import resource
+    except ImportError:  # Windows has no resource module.
+        return None
+    # Linux reports kilobytes.
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+
+
+class StreamProfile:
+    """Time the stages of streamed forecasting, to find its bottleneck.
+
+    Does nothing unless the path is set. Each lap() adds the time since the
+    previous lap to a named stage, so one lap() call after a piece of code
+    times that code.
+    """
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        self.laps: dict[str, list[float]] = defaultdict(list)
+        self.started = self.last = time.perf_counter()
+
+    @staticmethod
+    def _wait_for_gpu() -> None:
+        # GPU work is asynchronous: wait, so it is not billed to a later stage.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+    def reset(self) -> None:
+        """Start the next lap now, dropping the time since the last one."""
+        if self.path:
+            self._wait_for_gpu()
+            self.last = time.perf_counter()
+
+    def lap(self, stage: str) -> None:
+        """Add the time since the previous lap to the named stage."""
+        if not self.path:
+            return
+        self._wait_for_gpu()
+        now = time.perf_counter()
+        self.laps[stage].append(now - self.last)
+        self.last = now
+
+    def write(self, **settings: Any) -> None:
+        """Save the stage timings and the peak memory as JSON."""
+        if not self.path:
+            return
+        wall = time.perf_counter() - self.started
+        stages = {
+            stage: {
+                "calls": len(seconds),
+                "total_seconds": sum(seconds),
+                "mean_seconds": sum(seconds) / len(seconds),
+                "per_call_seconds": seconds,
+            }
+            for stage, seconds in self.laps.items()
+        }
+        accounted = sum(stage["total_seconds"] for stage in stages.values())
+        profile: dict[str, Any] = {
+            "settings": settings,
+            "wall_seconds": wall,
+            "unaccounted_seconds": wall - accounted,
+            "stages": stages,
+            "host_peak_rss_gb": _peak_rss_gb(),
+        }
+        if torch.cuda.is_available():
+            profile["gpu_peak_allocated_gb"] = (
+                torch.cuda.max_memory_allocated() / 1e9
+            )
+            profile["gpu_peak_reserved_gb"] = (
+                torch.cuda.max_memory_reserved() / 1e9
+            )
+        Path(self.path).write_text(json.dumps(profile, indent=2) + "\n")
+
+
 def _resize_dimension(group: zarr.Group, dimension: str, size: int) -> None:
     """ resize only arrays whose xarray dimensions include the named axis """
     for name in group.array_keys():
@@ -210,8 +294,10 @@ def _stream_batch_to_zarr(
     num_members: int | None,
     time_offset: int,
     group: Any,
+    profile: StreamProfile | None = None,
 ) -> Any:
     """ stream each selected lead of each member without accumulating them """
+    profile = profile or StreamProfile(None)
     positions = {lead: index for index, lead in enumerate(selected_leads)}
     for member in range(num_members or 1):
         seen = set()
@@ -219,10 +305,13 @@ def _stream_batch_to_zarr(
             torch.no_grad(),
             torch.amp.autocast("cuda", dtype=torch.float16),
         ):
+            profile.reset()
             for lead, mean in model.iter_forecast_means(batch):
+                profile.lap("model_step")
                 if lead not in positions:
                     continue
                 frame = mean[..., fields].detach().cpu().numpy()
+                profile.lap("to_cpu")
                 step = forecast_to_xarray(
                     forecast=frame[..., None, :],
                     zero_times=zero_times,
@@ -234,14 +323,18 @@ def _stream_batch_to_zarr(
                 )
                 if num_members is not None:
                     step = step.expand_dims(realization=[member])
+                profile.lap("to_xarray")
                 for variable, factor in VARIABLES_WITH_SCALING_FACTORS.items():
                     if variable in step:
                         step[variable] = step[variable] / factor
+                profile.lap("rescale")
+                write_stage = "zarr_init" if group is None else "zarr_write"
                 group = _write_forecast_region(
                     zarr_path, group, step, positions[lead], selected_leads,
                     member if num_members is not None else None,
                     num_members, time_offset,
                 )
+                profile.lap(write_stage)
                 seen.add(lead)
                 del frame, step
         if seen != set(selected_leads):
@@ -312,6 +405,7 @@ def generate_forecasts(
         raise ValueError("No selected forecast lead times")
     if stream_to_zarr and zarr_path.exists():
         raise FileExistsError(zarr_path)
+    profile = StreamProfile(os.environ.get(PROFILE_ENV))
     group = None
     time_offset = 0
 
@@ -327,6 +421,7 @@ def generate_forecasts(
                 model, batch, zero_times, zarr_path, lead_time_hours,
                 fields, variables_and_levels, temporal_resolution_hours,
                 lats, lons, num_ensemble_members, time_offset, group,
+                profile,
             )
             time_offset += len(zero_times)
             continue
@@ -395,6 +490,12 @@ def generate_forecasts(
     if stream_to_zarr and group is not None:
         # Resizing metadata must be consolidated after the final write.
         zarr.consolidate_metadata(str(zarr_path))
+        profile.write(
+            leads=len(lead_time_hours),
+            members=num_ensemble_members,
+            fields=len(fields),
+            inits=time_offset,
+        )
 
 
 # %%

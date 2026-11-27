@@ -468,3 +468,54 @@ def test_direct_zarr_streaming_matches_original_output(tmp_path: Path) -> None:
     with xr.open_zarr(streamed) as direct:
         direct = direct.load()
     xr.testing.assert_equal(direct, regular)
+
+
+def test_stream_profile_is_written_only_when_requested(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """time each streamed stage without changing the saved forecast"""
+    import json
+
+    from otter.evaluate.save_forecasts import PROFILE_ENV, generate_forecasts
+
+    class StreamOnlyModel(MockModel):
+        def iter_forecast_means(self, batch):
+            for lead in (6, 12, 18, 24):
+                yield lead, torch.full((1, 5, 10, 1), float(lead))
+
+    ds = MockGriddedWeatherTask()
+    ds.target_timedeltas = ds.temporal_resolution * np.arange(1, 5)
+    batch = MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))
+    model = StreamOnlyModel()
+    plain = tmp_path / "plain.zarr"
+    timed = tmp_path / "timed.zarr"
+    profile = tmp_path / "profile.json"
+
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    generate_forecasts("test", model, [batch], ds, plain, stream_to_zarr=True)
+    assert not list(tmp_path.glob("*.json"))
+
+    monkeypatch.setenv(PROFILE_ENV, str(profile))
+    generate_forecasts("test", model, [batch], ds, timed, stream_to_zarr=True)
+    saved = json.loads(profile.read_text())
+    assert saved["settings"] == {
+        "leads": 4,
+        "members": None,
+        "fields": 1,
+        "inits": 1,
+    }
+    assert {n: s["calls"] for n, s in saved["stages"].items()} == {
+        "model_step": 4,
+        "to_cpu": 4,
+        "to_xarray": 4,
+        "rescale": 4,
+        "zarr_init": 1,
+        "zarr_write": 3,
+    }
+    assert all(s["total_seconds"] >= 0 for s in saved["stages"].values())
+    assert saved["wall_seconds"] >= sum(
+        s["total_seconds"] for s in saved["stages"].values()
+    )
+    with xr.open_zarr(plain) as expected, xr.open_zarr(timed) as actual:
+        xr.testing.assert_equal(actual.load(), expected.load())

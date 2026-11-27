@@ -1,6 +1,12 @@
 # %%
 import argparse
 import logging
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    wait,
+)
 from pathlib import Path
 from typing import Any
 
@@ -210,42 +216,83 @@ def _stream_batch_to_zarr(
     num_members: int | None,
     time_offset: int,
     group: Any,
+    write_workers: int = 0,
 ) -> Any:
-    """ stream each selected lead of each member without accumulating them """
+    """ stream each selected lead of each member without accumulating them
+
+    With write_workers > 0, that many threads convert and write leads while
+    the model computes the next one. Each lead/member fills its own Zarr
+    chunks (chunk size 1 along lead and member), so writes never overlap.
+    At most write_workers frames wait on the host at a time.
+    """
     positions = {lead: index for index, lead in enumerate(selected_leads)}
-    for member in range(num_members or 1):
-        seen = set()
-        with (
-            torch.no_grad(),
-            torch.amp.autocast("cuda", dtype=torch.float16),
-        ):
-            for lead, mean in model.iter_forecast_means(batch):
-                if lead not in positions:
-                    continue
-                frame = mean[..., fields].detach().cpu().numpy()
-                step = forecast_to_xarray(
-                    forecast=frame[..., None, :],
-                    zero_times=zero_times,
-                    temporal_resolution_hours=temporal_resolution_hours,
-                    variables_and_levels=variables_and_levels,
-                    lats=lats,
-                    lons=lons,
-                    lead_time_hours=[lead],
-                )
-                if num_members is not None:
-                    step = step.expand_dims(realization=[member])
-                for variable, factor in VARIABLES_WITH_SCALING_FACTORS.items():
-                    if variable in step:
-                        step[variable] = step[variable] / factor
-                group = _write_forecast_region(
-                    zarr_path, group, step, positions[lead], selected_leads,
-                    member if num_members is not None else None,
-                    num_members, time_offset,
-                )
-                seen.add(lead)
-                del frame, step
-        if seen != set(selected_leads):
-            raise ValueError("Missing selected leads in streamed forecast")
+
+    def write(
+        frame: npt.NDArray[Any],
+        lead: int,
+        member: int | None,
+        group: Any,
+    ) -> Any:
+        """ convert one lead/member to physical units and write it """
+        step = forecast_to_xarray(
+            forecast=frame[..., None, :],
+            zero_times=zero_times,
+            temporal_resolution_hours=temporal_resolution_hours,
+            variables_and_levels=variables_and_levels,
+            lats=lats,
+            lons=lons,
+            lead_time_hours=[lead],
+        )
+        if member is not None:
+            step = step.expand_dims(realization=[member])
+        for variable, factor in VARIABLES_WITH_SCALING_FACTORS.items():
+            if variable in step:
+                step[variable] = step[variable] / factor
+        return _write_forecast_region(
+            zarr_path, group, step, positions[lead], selected_leads,
+            member, num_members, time_offset,
+        )
+
+    pool = ThreadPoolExecutor(write_workers) if write_workers else None
+    pending: set[Future[Any]] = set()
+    try:
+        for member in range(num_members or 1):
+            index = member if num_members is not None else None
+            seen = set()
+            with (
+                torch.no_grad(),
+                torch.amp.autocast("cuda", dtype=torch.float16),
+            ):
+                for lead, mean in model.iter_forecast_means(batch):
+                    if lead not in positions:
+                        continue
+                    frame = mean[..., fields].detach().cpu().numpy()
+                    if group is None:
+                        # The first write creates the store, so it runs alone.
+                        group = write(frame, lead, index, None)
+                    elif pool is None:
+                        write(frame, lead, index, group)
+                    else:
+                        # Bound host memory to one waiting frame per worker.
+                        while len(pending) >= write_workers:
+                            done, pending = wait(
+                                pending, return_when=FIRST_COMPLETED,
+                            )
+                            for future in done:
+                                future.result()
+                        pending.add(
+                            pool.submit(write, frame, lead, index, group)
+                        )
+                    seen.add(lead)
+                    del frame
+            if seen != set(selected_leads):
+                raise ValueError("Missing selected leads in streamed forecast")
+        # Finish this batch: the next one resizes the time axis.
+        for future in pending:
+            future.result()
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
     return group
 
 
@@ -276,6 +323,7 @@ def generate_forecasts(
     lead_frequency_hours: int | None = None,
     num_ensemble_members: int | None = None,
     stream_to_zarr: bool = False,
+    write_workers: int = 0,
 ):
     """Forecast from each init in the dataloader, and save to zarr.
 
@@ -286,7 +334,15 @@ def generate_forecasts(
     stream_to_zarr writes one selected lead/member at a time to Zarr.
     It bounds GPU and CPU output memory independent of horizon and members.
     Training and the default inference path remain unchanged.
+
+    write_workers > 0 converts and writes streamed leads in that many
+    threads, overlapping the host work with the model and with each other.
+    The saved forecast is identical; 0 writes on the main thread.
     """
+    if write_workers < 0:
+        raise ValueError("write_workers must be zero or positive")
+    if write_workers and not stream_to_zarr:
+        raise ValueError("write_workers requires stream_to_zarr")
     lats = ds.dataset.get_coord_by_name("latitude").values
     lons = ds.dataset.get_coord_by_name("longitude").values
 
@@ -327,6 +383,7 @@ def generate_forecasts(
                 model, batch, zero_times, zarr_path, lead_time_hours,
                 fields, variables_and_levels, temporal_resolution_hours,
                 lats, lons, num_ensemble_members, time_offset, group,
+                write_workers,
             )
             time_offset += len(zero_times)
             continue

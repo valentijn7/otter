@@ -282,6 +282,7 @@ def forecast(
     ensemble_members: Optional[int] = None,
     seed: int = DEFAULT_SEED,
     stream_to_zarr: bool = False,
+    write_workers: int = 0,
 ) -> None:
     """Forecast from ERA5 initial conditions, and save it as a zarr.
 
@@ -309,6 +310,8 @@ def forecast(
         seed: Seeds the dropout of MC dropout ensembles.
         stream_to_zarr: Write each selected lead/member to Zarr immediately,
             avoiding full-forecast output buffers on GPU and CPU.
+        write_workers: With stream_to_zarr, convert and write leads in this
+            many threads while the model runs. 0 writes on the main thread.
     """
     model, config = load_pretrained(
         repo_id_or_path,
@@ -342,6 +345,7 @@ def forecast(
         lead_frequency_hours=lead_frequency_hours,
         num_ensemble_members=ensemble_members,
         stream_to_zarr=stream_to_zarr,
+        write_workers=write_workers,
     )
 
 
@@ -472,6 +476,7 @@ def main(args_list: Optional[list[str]] = None) -> None:
     )
     forecast_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     forecast_parser.add_argument("--stream_to_zarr", action="store_true")
+    forecast_parser.add_argument("--write_workers", type=int, default=0)
 
     args = parser.parse_args(args_list)
     if args.command == "export":
@@ -503,6 +508,7 @@ def main(args_list: Optional[list[str]] = None) -> None:
             ensemble_members=args.ensemble_members,
             seed=args.seed,
             stream_to_zarr=args.stream_to_zarr,
+            write_workers=args.write_workers,
         )
 
 

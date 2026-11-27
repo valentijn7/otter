@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 import torch
 import xarray as xr
 
@@ -504,18 +505,174 @@ def test_stream_profile_is_written_only_when_requested(
         "members": None,
         "fields": 1,
         "inits": 1,
+        "write_workers": 0,
     }
     assert {n: s["calls"] for n, s in saved["stages"].items()} == {
         "model_step": 4,
         "to_cpu": 4,
-        "to_xarray": 4,
-        "rescale": 4,
         "zarr_init": 1,
-        "zarr_write": 3,
+        "write": 3,
+        "write_drain": 1,
+        "worker_to_xarray": 4,
+        "worker_rescale": 4,
+        "worker_zarr": 4,
     }
     assert all(s["total_seconds"] >= 0 for s in saved["stages"].values())
     assert saved["wall_seconds"] >= sum(
-        s["total_seconds"] for s in saved["stages"].values()
+        s["total_seconds"]
+        for name, s in saved["stages"].items()
+        if not name.startswith("worker_")
     )
     with xr.open_zarr(plain) as expected, xr.open_zarr(timed) as actual:
         xr.testing.assert_equal(actual.load(), expected.load())
+
+
+class _NumberedStreamModel(MockModel):
+    """yield a distinct value for every call, lead, field and grid point"""
+
+    def __init__(self, leads, fields):
+        super().__init__()
+        self.leads = leads
+        self.fields = fields
+        self.calls = 0
+
+    def forward(self, *args, **kwargs):
+        raise AssertionError("Streaming should not call full forward")
+
+    def iter_forecast_means(self, batch):
+        self.calls += 1
+        grid = torch.arange(50.0).reshape(1, 5, 10, 1)
+        offsets = 100 * torch.arange(1.0, self.fields + 1)
+        for lead in self.leads:
+            yield lead, 10_000 * self.calls + lead * 1_000 + offsets + grid
+
+
+def _numbered_task(fields: list[str], num_leads: int):
+    ds = MockGriddedWeatherTask()
+    ds.trg_variables_and_levels = fields
+    ds.target_timedeltas = ds.temporal_resolution * np.arange(
+        1, num_leads + 1
+    )
+    return ds
+
+
+def test_parallel_writes_match_main_thread_writes(tmp_path: Path) -> None:
+    """ save the same forecast with and without writer threads """
+    from otter.evaluate.save_forecasts import generate_forecasts
+
+    fields = [
+        "2m_temperature", "geopotential/level_500", "temperature/level_850",
+    ]
+    leads = (6, 12, 18, 24, 30, 36)
+    batches = [
+        MockBatch(zero_time=np.array([np.datetime64("2020-01-01")])),
+        MockBatch(zero_time=np.array([np.datetime64("2020-01-02")])),
+    ]
+    outputs = {}
+    for workers in (0, 3):
+        outputs[workers] = tmp_path / f"workers_{workers}.zarr"
+        generate_forecasts(
+            "test", _NumberedStreamModel(leads, len(fields)), batches,
+            _numbered_task(fields, len(leads)), outputs[workers],
+            lead_frequency_hours=12, num_ensemble_members=2,
+            stream_to_zarr=True, write_workers=workers,
+        )
+
+    with xr.open_zarr(outputs[0]) as inline, xr.open_zarr(outputs[3]) as par:
+        inline = inline.load()
+        par = par.load()
+    xr.testing.assert_identical(par, inline)
+
+    # independent expectation: call = 2 * date + member + 1
+    calls = 2 * np.arange(2)[:, None] + np.arange(2)[None, :] + 1
+    selected = np.array([12, 24, 36])
+    grid = np.arange(50.0).reshape(5, 10)
+    expected = (
+        10_000 * calls[:, :, None, None, None]
+        + 1_000 * selected[None, None, :, None, None]
+        + 100
+        + grid[None, None, None]
+    )
+    actual = par["2m_temperature"].transpose(
+        "time", "realization", "prediction_timedelta", "latitude", "longitude"
+    )
+    np.testing.assert_array_equal(actual, expected)
+    geopotential = par["geopotential"].sel(level=500).transpose(
+        "time", "realization", "prediction_timedelta", "latitude", "longitude"
+    )
+    np.testing.assert_allclose(
+        geopotential, (expected + 100) / 1e-3, rtol=1e-6,
+    )
+    assert par["geopotential"].sel(level=850).isnull().all()
+
+
+def test_parallel_writes_overlap(tmp_path: Path, monkeypatch) -> None:
+    """ run two writes at once; serial writes would break the barrier """
+    import threading
+
+    from otter.evaluate import save_forecasts
+
+    barrier = threading.Barrier(2, timeout=10)
+    original = save_forecasts._write_forecast_region
+
+    def meet_then_write(zarr_path, group, *args):
+        if group is not None:
+            barrier.wait()
+        return original(zarr_path, group, *args)
+
+    monkeypatch.setattr(
+        save_forecasts, "_write_forecast_region", meet_then_write,
+    )
+    leads = (6, 12, 18, 24, 30)
+    save_forecasts.generate_forecasts(
+        "test", _NumberedStreamModel(leads, 1),
+        [MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))],
+        _numbered_task(["2m_temperature"], len(leads)),
+        tmp_path / "overlap.zarr", stream_to_zarr=True, write_workers=2,
+    )
+    with xr.open_zarr(tmp_path / "overlap.zarr") as saved:
+        assert saved.sizes["prediction_timedelta"] == 5
+
+
+def test_writer_errors_reach_the_caller(tmp_path: Path, monkeypatch) -> None:
+    """ raise a failed background write instead of hiding it """
+    from otter.evaluate import save_forecasts
+
+    original = save_forecasts._write_forecast_region
+    calls = []
+
+    def fail_third_write(*args):
+        calls.append(None)
+        if len(calls) == 3:
+            raise OSError("disk full")
+        return original(*args)
+
+    monkeypatch.setattr(
+        save_forecasts, "_write_forecast_region", fail_third_write,
+    )
+    leads = (6, 12, 18, 24)
+    with pytest.raises(OSError, match="disk full"):
+        save_forecasts.generate_forecasts(
+            "test", _NumberedStreamModel(leads, 1),
+            [MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))],
+            _numbered_task(["2m_temperature"], len(leads)),
+            tmp_path / "failed.zarr", stream_to_zarr=True, write_workers=2,
+        )
+
+
+@pytest.mark.parametrize(
+    ("workers", "stream", "message"),
+    [(-1, True, "zero or positive"), (2, False, "requires stream_to_zarr")],
+)
+def test_write_workers_are_validated(
+    tmp_path: Path, workers: int, stream: bool, message: str,
+) -> None:
+    """ reject writer threads that cannot apply """
+    from otter.evaluate.save_forecasts import generate_forecasts
+
+    with pytest.raises(ValueError, match=message):
+        generate_forecasts(
+            "test", MockModel(), [], MockGriddedWeatherTask(),
+            tmp_path / "unused.zarr",
+            stream_to_zarr=stream, write_workers=workers,
+        )

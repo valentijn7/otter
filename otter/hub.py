@@ -12,13 +12,20 @@ Export an experiment from _results (needs a GPU for the reference forecast):
 Forecast from a Hub repo, or from an exported folder (needs a GPU):
     python -m otter.hub forecast <org>/<name> --init_time 2020-07-01T00 \
         --output forecast.zarr
+
+Several inits in one process load the model once, and take one output each:
+    python -m otter.hub forecast <org>/<name> \
+        --init_time 2020-07-01T00 2020-07-02T00 \
+        --output day1.zarr day2.zarr
 """
 
 import argparse
+import copy
 import logging
 import shutil
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 from huggingface_hub import HfApi, snapshot_download
@@ -269,10 +276,19 @@ def load_pretrained(
     return model.to(device).eval(), config
 
 
+def _config_for_init(config: DictConfig, init_time: str) -> DictConfig:
+    """The config of a forecast from another init, for the same model."""
+    updated = copy.deepcopy(config)
+    dataset = updated.test_dataloader.dataset
+    dataset.start_date_zero_time = init_time
+    dataset.end_date_zero_time = init_time
+    return updated
+
+
 def forecast(
     repo_id_or_path: Path | str,
-    init_time: str,
-    output_path: Path | str,
+    init_time: str | Sequence[str],
+    output_path: Path | str | Sequence[Path | str],
     end_init_time: Optional[str] = None,
     lead_time_hours: Optional[int] = None,
     headline_only: bool = False,
@@ -293,11 +309,12 @@ def forecast(
 
     Arguments:
         repo_id_or_path: Hub repo ID, or the path of an exported folder.
-        init_time: Time of the first forecast's initial conditions.
-        output_path: Path of the zarr store to write.
+        init_time: Time of the first forecast's initial conditions. A list
+            forecasts from each init in turn, loading the model once.
+        output_path: Path of the zarr store to write; one per init.
         end_init_time: If set, forecast from every init between init_time
             and end_init_time, spaced as in evaluation: 12 hours apart for
-            the base configs.
+            the base configs. Only for a single init_time.
         lead_time_hours: Forecast length. Defaults to the config's
             evaluation length, 240 hours.
         headline_only: Save only the headline variables and levels.
@@ -308,7 +325,8 @@ def forecast(
         revision: Hub revision (branch, tag or commit hash) to load.
         ensemble_members: Size of an MC dropout model's ensemble. Defaults
             to the size it was validated with.
-        seed: Seeds the dropout of MC dropout ensembles.
+        seed: Seeds the dropout of MC dropout ensembles, again for each init,
+            so that a forecast does not depend on those before it.
         stream_to_zarr: Write each selected lead/member to Zarr immediately,
             avoiding full-forecast output buffers on GPU and CPU.
         write_workers: With stream_to_zarr, convert and write leads in this
@@ -317,11 +335,31 @@ def forecast(
             MiB, of the chunks to save (default 64): each holds one time,
             one level, the grid and as many leads and members as fit.
     """
+    init_times = [init_time] if isinstance(init_time, str) else list(init_time)
+    output_paths = (
+        [Path(output_path)]
+        if isinstance(output_path, (str, Path))
+        else [Path(path) for path in output_path]
+    )
+    if not init_times or len(init_times) != len(output_paths):
+        raise ValueError("Give one output path for each init time")
+    if len(set(init_times)) != len(init_times):
+        raise ValueError("The init times must differ")
+    if len(set(output_paths)) != len(output_paths):
+        raise ValueError("The output paths must differ")
+    if len(init_times) > 1 and end_init_time is not None:
+        raise ValueError("end_init_time needs a single init time")
+    if stream_to_zarr:
+        # Fail before loading the model, not after the first forecasts.
+        for path in output_paths:
+            if path.exists():
+                raise FileExistsError(path)
+
     model, config = load_pretrained(
         repo_id_or_path,
         revision=revision,
         overrides=forecast_overrides(
-            init_time,
+            init_times[0],
             data_path=data_path,
             end_init_time=end_init_time,
             lead_time_hours=lead_time_hours,
@@ -337,21 +375,29 @@ def forecast(
         enable_mc_dropout(model)
         ensemble_members = ensemble_members or validated_ensemble_members
 
-    dataloader = instantiate(config.test_dataloader)
-    torch.manual_seed(seed)
-    generate_forecasts(
-        experiment_name=str(repo_id_or_path),
-        model=model,
-        dataloader=dataloader,
-        ds=dataloader.dataset,
-        zarr_path=Path(output_path),
-        headline_only=headline_only,
-        lead_frequency_hours=lead_frequency_hours,
-        num_ensemble_members=ensemble_members,
-        stream_to_zarr=stream_to_zarr,
-        write_workers=write_workers,
-        chunk_target_mib=chunk_target_mib,
-    )
+    for index, (init, path) in enumerate(zip(init_times, output_paths)):
+        started = time.perf_counter()
+        run_config = config if index == 0 else _config_for_init(config, init)
+        dataloader = instantiate(run_config.test_dataloader)
+        torch.manual_seed(seed)
+        generate_forecasts(
+            experiment_name=str(repo_id_or_path),
+            model=model,
+            dataloader=dataloader,
+            ds=dataloader.dataset,
+            zarr_path=path,
+            headline_only=headline_only,
+            lead_frequency_hours=lead_frequency_hours,
+            num_ensemble_members=ensemble_members,
+            stream_to_zarr=stream_to_zarr,
+            write_workers=write_workers,
+            chunk_target_mib=chunk_target_mib,
+        )
+        logging.info(
+            f"Forecast from {init} saved to {path} "
+            f"in {time.perf_counter() - started:.1f} s "
+            f"({index + 1} of {len(init_times)})."
+        )
 
 
 def _model_card(
@@ -463,8 +509,16 @@ def main(args_list: Optional[list[str]] = None) -> None:
         "forecast", help="Forecast with a Hub model. Needs a GPU."
     )
     forecast_parser.add_argument("repo_id_or_path", type=str)
-    forecast_parser.add_argument("--init_time", type=str, required=True)
-    forecast_parser.add_argument("--output", type=str, required=True)
+    forecast_parser.add_argument(
+        "--init_time", type=str, nargs="+", required=True
+    )
+    forecast_parser.add_argument(
+        "--output",
+        type=str,
+        nargs="+",
+        required=True,
+        help="One zarr path for each init time.",
+    )
     forecast_parser.add_argument("--end_init_time", type=str, default=None)
     forecast_parser.add_argument("--lead_time_hours", type=int, default=None)
     forecast_parser.add_argument("--headline_only", action="store_true")

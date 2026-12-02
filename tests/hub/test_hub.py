@@ -24,7 +24,9 @@ from otter.hub import (
     WEATHERBENCH2_ERA5,
     WEIGHTS_FILE,
     ZARR_DATASOURCE,
+    _config_for_init,
     export_experiment,
+    forecast,
     forecast_overrides,
     load_pretrained,
 )
@@ -137,3 +139,122 @@ def test_forecast_overrides_select_one_init(tmp_path: Path) -> None:
     assert task.get_zero_times() == [np.datetime64(INIT_TIME)]
     assert len(task.target_timedeltas) == 48 // 6
     assert not task.load_targets
+
+
+def _fake_forecast_run(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
+    """ replace model loading and forecasting, recording what happens """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from otter import hub
+
+    record: dict[str, list] = {"loaded": [], "seeds": [], "generated": []}
+    config = OmegaConf.create(
+        {
+            "test_dataloader": {
+                "dataset": {
+                    "start_date_zero_time": "2020-07-01T00",
+                    "end_date_zero_time": "2020-07-01T00",
+                }
+            }
+        }
+    )
+
+    def load_pretrained(*args, **kwargs):
+        record["loaded"].append(kwargs["overrides"])
+        return MagicMock(), config
+
+    def fake_instantiate(dataloader):
+        init = dataloader.dataset.start_date_zero_time
+        assert dataloader.dataset.end_date_zero_time == init
+        return SimpleNamespace(dataset=SimpleNamespace(init=init))
+
+    def generate_forecasts(**kwargs):
+        record["generated"].append(
+            (kwargs["dataloader"].dataset.init, kwargs["zarr_path"])
+        )
+
+    monkeypatch.setattr(hub, "load_pretrained", load_pretrained)
+    monkeypatch.setattr(hub, "mc_dropout_ensemble_size", lambda config: None)
+    monkeypatch.setattr(hub, "instantiate", fake_instantiate)
+    monkeypatch.setattr(hub, "generate_forecasts", generate_forecasts)
+    monkeypatch.setattr(hub.torch, "manual_seed", record["seeds"].append)
+    return record
+
+
+def test_forecast_loads_the_model_once_for_several_inits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ forecast each init into its own store, seeded the same way """
+    record = _fake_forecast_run(monkeypatch)
+    inits = ["2020-07-01T00", "2020-07-02T00", "2020-07-03T00"]
+    outputs = [tmp_path / f"{index}.zarr" for index in range(3)]
+
+    forecast("repo", inits, outputs, seed=7)
+
+    assert len(record["loaded"]) == 1
+    assert record["seeds"] == [7, 7, 7]
+    assert record["generated"] == list(zip(inits, outputs))
+
+
+def test_forecast_with_one_init_still_takes_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = _fake_forecast_run(monkeypatch)
+    forecast("repo", "2020-07-01T00", str(tmp_path / "a.zarr"))
+    assert record["generated"] == [("2020-07-01T00", tmp_path / "a.zarr")]
+
+
+@pytest.mark.parametrize(
+    ("inits", "outputs", "end", "message"),
+    [
+        (["a", "b"], ["x.zarr"], None, "one output path"),
+        (["a", "a"], ["x.zarr", "y.zarr"], None, "init times must differ"),
+        (["a", "b"], ["x.zarr", "x.zarr"], None, "output paths must differ"),
+        (["a", "b"], ["x.zarr", "y.zarr"], "c", "single init time"),
+    ],
+)
+def test_forecast_rejects_inconsistent_inits_before_loading(
+    monkeypatch: pytest.MonkeyPatch, inits: list[str], outputs: list[str],
+    end: str | None, message: str,
+) -> None:
+    record = _fake_forecast_run(monkeypatch)
+    with pytest.raises(ValueError, match=message):
+        forecast("repo", inits, outputs, end_init_time=end)
+    assert not record["loaded"]
+
+
+def test_streamed_forecast_refuses_existing_output_before_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = _fake_forecast_run(monkeypatch)
+    (tmp_path / "b.zarr").mkdir()
+    with pytest.raises(FileExistsError):
+        forecast(
+            "repo", ["a", "b"], [tmp_path / "a.zarr", tmp_path / "b.zarr"],
+            stream_to_zarr=True,
+        )
+    assert not record["loaded"]
+
+
+def test_config_for_init_moves_only_the_dates() -> None:
+    config = OmegaConf.create(
+        {
+            "model": {"layers": 2},
+            "test_dataloader": {
+                "dataset": {
+                    "start_date_zero_time": "2020-07-01T00",
+                    "end_date_zero_time": "2020-07-05T00",
+                }
+            },
+        }
+    )
+    moved = _config_for_init(config, "2020-07-09T06")
+    assert moved.test_dataloader.dataset.start_date_zero_time == (
+        "2020-07-09T06"
+    )
+    assert moved.test_dataloader.dataset.end_date_zero_time == "2020-07-09T06"
+    assert moved.model == config.model
+    assert config.test_dataloader.dataset.end_date_zero_time == (
+        "2020-07-05T00"
+    )

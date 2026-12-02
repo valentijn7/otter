@@ -434,7 +434,9 @@ def test_direct_zarr_streaming_appends_dates_and_bounds_step_size(
     np.testing.assert_array_equal(actual[1], [
         [306, 312, 318, 324], [406, 412, 418, 424],
     ])
-    assert xr.open_zarr(output)["2m_temperature"].encoding["chunks"][-1] == 1
+    # All leads and members of a date fit one chunk of the default size.
+    chunks = xr.open_zarr(output)["2m_temperature"].encoding["chunks"]
+    assert chunks == (2, 1, 5, 10, 4)
 
 
 def test_direct_zarr_streaming_matches_original_output(tmp_path: Path) -> None:
@@ -551,67 +553,216 @@ def test_parallel_writes_match_main_thread_writes(tmp_path: Path) -> None:
 
 
 def test_parallel_writes_overlap(tmp_path: Path, monkeypatch) -> None:
-    """ run two writes at once; serial writes would break the barrier """
+    """ write two variables at once; serial writes would break the barrier """
     import threading
 
     from otter.evaluate import save_forecasts
 
     barrier = threading.Barrier(2, timeout=10)
-    original = save_forecasts._write_forecast_region
+    original = save_forecasts._write_chunk_group
 
-    def meet_then_write(zarr_path, group, *args):
-        if group is not None:
-            barrier.wait()
-        return original(zarr_path, group, *args)
+    def meet_then_write(*args):
+        barrier.wait()
+        return original(*args)
 
-    monkeypatch.setattr(
-        save_forecasts, "_write_forecast_region", meet_then_write,
-    )
+    monkeypatch.setattr(save_forecasts, "_write_chunk_group", meet_then_write)
+    fields = ["2m_temperature", "temperature/level_850"]
     leads = (6, 12, 18, 24, 30)
     save_forecasts.generate_forecasts(
-        "test", _NumberedStreamModel(leads, 1),
+        "test", _NumberedStreamModel(leads, 2),
         [MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))],
-        _numbered_task(["2m_temperature"], len(leads)),
+        _numbered_task(fields, len(leads)),
         tmp_path / "overlap.zarr", stream_to_zarr=True, write_workers=2,
     )
     with xr.open_zarr(tmp_path / "overlap.zarr") as saved:
         assert saved.sizes["prediction_timedelta"] == 5
 
 
-def test_writer_errors_reach_the_caller(tmp_path: Path, monkeypatch) -> None:
-    """ raise a failed background write instead of hiding it """
+@pytest.mark.parametrize("workers", [0, 2])
+def test_writer_errors_reach_the_caller(
+    tmp_path: Path, monkeypatch, workers: int,
+) -> None:
+    """ raise a failed chunk write instead of hiding it """
     from otter.evaluate import save_forecasts
 
-    original = save_forecasts._write_forecast_region
+    original = save_forecasts._write_chunk_group
     calls = []
 
-    def fail_third_write(*args):
+    def fail_second_write(*args):
         calls.append(None)
-        if len(calls) == 3:
+        if len(calls) == 2:
             raise OSError("disk full")
         return original(*args)
 
     monkeypatch.setattr(
-        save_forecasts, "_write_forecast_region", fail_third_write,
+        save_forecasts, "_write_chunk_group", fail_second_write,
     )
     leads = (6, 12, 18, 24)
     with pytest.raises(OSError, match="disk full"):
         save_forecasts.generate_forecasts(
-            "test", _NumberedStreamModel(leads, 1),
+            "test", _NumberedStreamModel(leads, 2),
             [MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))],
-            _numbered_task(["2m_temperature"], len(leads)),
-            tmp_path / "failed.zarr", stream_to_zarr=True, write_workers=2,
+            _numbered_task(["2m_temperature", "temperature/level_850"], 4),
+            tmp_path / "failed.zarr", stream_to_zarr=True,
+            write_workers=workers,
         )
 
 
 @pytest.mark.parametrize(
-    ("workers", "stream", "message"),
-    [(-1, True, "zero or positive"), (2, False, "requires stream_to_zarr")],
+    ("members", "leads", "unit", "target", "expected"),
+    [
+        # Everything fits: one chunk holds all members and leads.
+        (10, 40, 100, 10**9, (10, 40)),
+        # Members shrink first, so a chunk keeps all leads.
+        (50, 40, 100, 140_000, (35, 40)),
+        # Not even one member of all leads fits: one member, fewer leads.
+        (50, 40, 100, 1_050, (1, 10)),
+        # One horizontal field is already above the target.
+        (3, 40, 100, 50, (1, 1)),
+        # No ensemble: leads shrink only.
+        (None, 40, 100, 1_050, (1, 10)),
+        (None, 40, 100, 10**9, (1, 40)),
+    ],
 )
-def test_write_workers_are_validated(
-    tmp_path: Path, workers: int, stream: bool, message: str,
+def test_chunk_layout_follows_the_target_size(
+    members: int | None, leads: int, unit: int, target: int,
+    expected: tuple[int, int],
 ) -> None:
-    """ reject writer threads that cannot apply """
+    """ keep members, then leads, together up to the target chunk size """
+    from otter.evaluate.save_forecasts import _chunk_layout
+
+    assert _chunk_layout(members, leads, unit, target) == expected
+
+
+@pytest.mark.parametrize("workers", [0, 3])
+@pytest.mark.parametrize("target_mib", [None, 0.0004, 0.0012, 0.003])
+def test_chunk_size_does_not_change_the_forecast(
+    tmp_path: Path, workers: int, target_mib: float | None,
+) -> None:
+    """ save the same values for any chunk size, with edge chunks """
+    from otter.evaluate.save_forecasts import generate_forecasts
+
+    fields = [
+        "2m_temperature", "geopotential/level_500", "temperature/level_850",
+    ]
+    leads = (6, 12, 18, 24, 30, 36, 42)
+    batches = [
+        MockBatch(zero_time=np.array([np.datetime64("2020-01-01")])),
+        MockBatch(zero_time=np.array([np.datetime64("2020-01-02")])),
+    ]
+    output = tmp_path / "chunked.zarr"
+    generate_forecasts(
+        "test", _NumberedStreamModel(leads, len(fields)), batches,
+        _numbered_task(fields, len(leads)), output,
+        num_ensemble_members=5, stream_to_zarr=True,
+        write_workers=workers, chunk_target_mib=target_mib,
+    )
+    with xr.open_zarr(output) as saved:
+        saved = saved.load()
+
+    # independent expectation: call = 5 * date + member + 1
+    calls = 5 * np.arange(2)[:, None] + np.arange(5)[None, :] + 1
+    selected = np.array(leads)
+    grid = np.arange(50.0).reshape(5, 10)
+    expected = (
+        10_000 * calls[:, :, None, None, None]
+        + 1_000 * selected[None, None, :, None, None]
+        + 100
+        + grid[None, None, None]
+    )
+    actual = saved["2m_temperature"].transpose(
+        "time", "realization", "prediction_timedelta", "latitude", "longitude"
+    )
+    np.testing.assert_array_equal(actual, expected)
+    levels = saved["temperature"].sel(level=850).transpose(
+        "time", "realization", "prediction_timedelta", "latitude", "longitude"
+    )
+    np.testing.assert_array_equal(levels, expected + 200)
+    assert saved["temperature"].sel(level=500).isnull().all()
+
+
+def test_chunks_hold_many_leads_and_members(tmp_path: Path) -> None:
+    """ write one chunk file per field and date, not one per lead/member """
+    from otter.evaluate.save_forecasts import generate_forecasts
+
+    fields = ["2m_temperature", "temperature/level_850"]
+    leads = (6, 12, 18, 24)
+    output = tmp_path / "files.zarr"
+    generate_forecasts(
+        "test", _NumberedStreamModel(leads, 2),
+        [MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))],
+        _numbered_task(fields, 4), output,
+        num_ensemble_members=3, stream_to_zarr=True,
+    )
+
+    def files(name: str) -> list[str]:
+        return sorted(
+            path.name for path in (output / name).iterdir()
+            if not path.name.startswith(".")
+        )
+
+    assert len(files("2m_temperature")) == 1
+    assert len(files("temperature")) == 1
+    # Coordinates are one chunk, not one file per value.
+    assert files("prediction_timedelta") == ["0"]
+    assert files("realization") == ["0"]
+    with xr.open_zarr(output) as saved:
+        assert saved["temperature"].encoding["chunks"] == (3, 1, 5, 10, 4, 1)
+
+
+def test_host_memory_holds_a_bounded_number_of_chunk_groups(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """ never hold more chunk groups than the bound, with slow writes """
+    import time
+    from dataclasses import dataclass
+
+    from otter.evaluate import save_forecasts
+
+    groups = []
+    live = []
+
+    @dataclass
+    class TrackedGroup(save_forecasts._ChunkGroup):
+        def __post_init__(self) -> None:
+            groups.append(self)
+            live.append(sum(bool(group.buffers) for group in groups))
+
+    original = save_forecasts._write_chunk_group
+
+    def slow_write(*args):
+        time.sleep(0.02)
+        return original(*args)
+
+    monkeypatch.setattr(save_forecasts, "_ChunkGroup", TrackedGroup)
+    monkeypatch.setattr(save_forecasts, "_write_chunk_group", slow_write)
+    leads = tuple(6 * (index + 1) for index in range(12))
+    # One lead per chunk: twelve chunk groups per member.
+    save_forecasts.generate_forecasts(
+        "test", _NumberedStreamModel(leads, 1),
+        [MockBatch(zero_time=np.array([np.datetime64("2020-01-01")]))],
+        _numbered_task(["2m_temperature"], len(leads)),
+        tmp_path / "bounded.zarr", stream_to_zarr=True, write_workers=2,
+        chunk_target_mib=250 / 1024**2,
+    )
+    assert len(groups) == 12
+    assert max(live) <= save_forecasts.BUFFERED_CHUNK_GROUPS
+
+
+@pytest.mark.parametrize(
+    ("workers", "chunk", "stream", "message"),
+    [
+        (-1, None, True, "zero or positive"),
+        (2, None, False, "requires stream_to_zarr"),
+        (0, 64.0, False, "chunk_target_mib requires stream_to_zarr"),
+        (0, 0.0, True, "chunk_target_mib must be positive"),
+    ],
+)
+def test_streaming_options_are_validated(
+    tmp_path: Path, workers: int, chunk: float | None, stream: bool,
+    message: str,
+) -> None:
+    """ reject writer threads and chunk sizes that cannot apply """
     from otter.evaluate.save_forecasts import generate_forecasts
 
     with pytest.raises(ValueError, match=message):
@@ -619,4 +770,5 @@ def test_write_workers_are_validated(
             "test", MockModel(), [], MockGriddedWeatherTask(),
             tmp_path / "unused.zarr",
             stream_to_zarr=stream, write_workers=workers,
+            chunk_target_mib=chunk,
         )

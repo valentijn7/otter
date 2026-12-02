@@ -283,6 +283,7 @@ def forecast(
     seed: int = DEFAULT_SEED,
     stream_to_zarr: bool = False,
     write_workers: int = 0,
+    chunk_target_mib: Optional[float] = None,
 ) -> None:
     """Forecast from ERA5 initial conditions, and save it as a zarr.
 
@@ -312,6 +313,9 @@ def forecast(
             avoiding full-forecast output buffers on GPU and CPU.
         write_workers: With stream_to_zarr, convert and write leads in this
             many threads while the model runs. 0 writes on the main thread.
+        chunk_target_mib: With stream_to_zarr, the uncompressed size, in
+            MiB, of the chunks to save (default 64): each holds one time,
+            one level, the grid and as many leads and members as fit.
     """
     model, config = load_pretrained(
         repo_id_or_path,
@@ -346,6 +350,7 @@ def forecast(
         num_ensemble_members=ensemble_members,
         stream_to_zarr=stream_to_zarr,
         write_workers=write_workers,
+        chunk_target_mib=chunk_target_mib,
     )
 
 
@@ -477,6 +482,9 @@ def main(args_list: Optional[list[str]] = None) -> None:
     forecast_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     forecast_parser.add_argument("--stream_to_zarr", action="store_true")
     forecast_parser.add_argument("--write_workers", type=int, default=0)
+    forecast_parser.add_argument(
+        "--chunk_target_mib", type=float, default=None
+    )
 
     args = parser.parse_args(args_list)
     if args.command == "export":
@@ -509,6 +517,7 @@ def main(args_list: Optional[list[str]] = None) -> None:
             seed=args.seed,
             stream_to_zarr=args.stream_to_zarr,
             write_workers=args.write_workers,
+            chunk_target_mib=args.chunk_target_mib,
         )
 
 

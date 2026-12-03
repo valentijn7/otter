@@ -209,7 +209,6 @@ def test_forecast_with_one_init_still_takes_strings(
     ("inits", "outputs", "end", "message"),
     [
         (["a", "b"], ["x.zarr"], None, "one output path"),
-        (["a", "a"], ["x.zarr", "y.zarr"], None, "init times must differ"),
         (["a", "b"], ["x.zarr", "x.zarr"], None, "output paths must differ"),
         (["a", "b"], ["x.zarr", "y.zarr"], "c", "single init time"),
     ],

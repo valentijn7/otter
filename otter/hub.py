@@ -343,8 +343,6 @@ def forecast(
     )
     if not init_times or len(init_times) != len(output_paths):
         raise ValueError("Give one output path for each init time")
-    if len(set(init_times)) != len(init_times):
-        raise ValueError("The init times must differ")
     if len(set(output_paths)) != len(output_paths):
         raise ValueError("The output paths must differ")
     if len(init_times) > 1 and end_init_time is not None:

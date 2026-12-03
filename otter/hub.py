@@ -300,6 +300,7 @@ def forecast(
     stream_to_zarr: bool = False,
     write_workers: int = 0,
     chunk_target_mib: Optional[float] = None,
+    warm_up: bool = False,
 ) -> None:
     """Forecast from ERA5 initial conditions, and save it as a zarr.
 
@@ -334,6 +335,11 @@ def forecast(
         chunk_target_mib: With stream_to_zarr, the uncompressed size, in
             MiB, of the chunks to save (default 64): each holds one time,
             one level, the grid and as many leads and members as fit.
+        warm_up: First forecast the first init once more, into a store
+            that is deleted afterwards. A compiled model gives slightly
+            different float16 results on its first forecast than on later
+            ones, so this makes every saved forecast one of the later kind,
+            whatever its place in the list.
     """
     init_times = [init_time] if isinstance(init_time, str) else list(init_time)
     output_paths = (
@@ -373,7 +379,14 @@ def forecast(
         enable_mc_dropout(model)
         ensemble_members = ensemble_members or validated_ensemble_members
 
-    for index, (init, path) in enumerate(zip(init_times, output_paths)):
+    runs = list(zip(init_times, output_paths))
+    warm_up_path = output_paths[0].with_name(output_paths[0].name + ".warmup")
+    if warm_up:
+        if warm_up_path.exists():
+            raise FileExistsError(warm_up_path)
+        runs.insert(0, (init_times[0], warm_up_path))
+
+    for index, (init, path) in enumerate(runs):
         started = time.perf_counter()
         run_config = config if index == 0 else _config_for_init(config, init)
         dataloader = instantiate(run_config.test_dataloader)
@@ -391,10 +404,17 @@ def forecast(
             write_workers=write_workers,
             chunk_target_mib=chunk_target_mib,
         )
+        if warm_up and index == 0:
+            shutil.rmtree(warm_up_path)
+            logging.info(
+                f"Warm-up forecast from {init} took "
+                f"{time.perf_counter() - started:.1f} s and was deleted."
+            )
+            continue
         logging.info(
             f"Forecast from {init} saved to {path} "
             f"in {time.perf_counter() - started:.1f} s "
-            f"({index + 1} of {len(init_times)})."
+            f"({index + 1 - int(warm_up)} of {len(init_times)})."
         )
 
 
@@ -535,6 +555,11 @@ def main(args_list: Optional[list[str]] = None) -> None:
     forecast_parser.add_argument("--stream_to_zarr", action="store_true")
     forecast_parser.add_argument("--write_workers", type=int, default=0)
     forecast_parser.add_argument(
+        "--warm_up",
+        action="store_true",
+        help="Forecast the first init once more first, and delete it.",
+    )
+    forecast_parser.add_argument(
         "--chunk_target_mib", type=float, default=None
     )
 
@@ -570,6 +595,7 @@ def main(args_list: Optional[list[str]] = None) -> None:
             stream_to_zarr=args.stream_to_zarr,
             write_workers=args.write_workers,
             chunk_target_mib=args.chunk_target_mib,
+            warm_up=args.warm_up,
         )
 
 

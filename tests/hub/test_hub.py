@@ -257,3 +257,34 @@ def test_config_for_init_moves_only_the_dates() -> None:
     assert config.test_dataloader.dataset.end_date_zero_time == (
         "2020-07-05T00"
     )
+
+
+def test_warm_up_forecast_is_run_first_and_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ run the first init once more before the real forecasts """
+    from otter import hub
+
+    record = _fake_forecast_run(monkeypatch)
+    seen = []
+
+    def generate_forecasts(**kwargs):
+        kwargs["zarr_path"].mkdir()
+        seen.append((kwargs["dataloader"].dataset.init, kwargs["zarr_path"]))
+
+    monkeypatch.setattr(hub, "generate_forecasts", generate_forecasts)
+    inits = ["2020-07-01T00", "2020-07-02T00"]
+    outputs = [tmp_path / "a.zarr", tmp_path / "b.zarr"]
+
+    forecast("repo", inits, outputs, warm_up=True)
+
+    warm = tmp_path / "a.zarr.warmup"
+    assert seen == [
+        ("2020-07-01T00", warm),
+        ("2020-07-01T00", outputs[0]),
+        ("2020-07-02T00", outputs[1]),
+    ]
+    assert not warm.exists()
+    assert outputs[0].exists() and outputs[1].exists()
+    assert len(record["loaded"]) == 1
+    assert record["seeds"] == [0, 0, 0]
